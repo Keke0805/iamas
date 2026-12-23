@@ -64,11 +64,14 @@ set_and_check(@PROJECT_NAME@_CMAKE_MODULE_PATH @PACKAGE_CMAKE_MODULE_INSTALL_PAT
 set(CMAKE_MODULE_PATH ${@PROJECT_NAME@_CMAKE_MODULE_PATH} ${CMAKE_MODULE_PATH})
 
 include(CMakeFindDependencyMacro)
-if(@OpenMP_Fortran_FOUND@) #OpenMP_Fortran_FOUND
+if(@iAMAS_OPENMP@)
     if(NOT OpenMP_Fortran_FOUND)
         find_package(OpenMP REQUIRED COMPONENTS Fortran)
     endif()
     set(@PROJECT_NAME@_OpenMP_FOUND True)
+endif()
+if(@iAMAS_KOKKOS_OPENMP@)
+    find_dependency(OpenMP COMPONENTS CXX)
 endif()
 if(NOT MPI_Fortran_FOUND)
     find_package(MPI REQUIRED COMPONENTS Fortran)

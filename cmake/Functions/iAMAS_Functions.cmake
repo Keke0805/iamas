@@ -92,7 +92,13 @@ function(iamas_fortran_target target)
     )
     # Enable OpenMP support
     if(iAMAS_OPENMP)
+        target_compile_definitions(${target} PRIVATE iAMAS_OPENMP)
         target_link_libraries(${target} PUBLIC OpenMP::OpenMP_Fortran)
+    elseif(iAMAS_KOKKOS_OPENMP)
+        target_compile_definitions(${target} PRIVATE iAMAS_KOKKOS_OPENMP)
+        if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-fno-openmp>)
+        endif()
     endif()
 
     # Compiler-specific options and flags

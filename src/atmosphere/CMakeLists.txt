@@ -466,6 +466,7 @@ list(TRANSFORM ATMOSPHERE_CORE_CHEMISTRY_SCHEMES_KOKKOS_SOURCES
      PREPEND chemistry/schemes/)
 add_library(flcl_chemistry STATIC
             ${ATMOSPHERE_CORE_CHEMISTRY_SCHEMES_KOKKOS_SOURCES})
+target_link_libraries(flcl_chemistry PUBLIC Kokkos::kokkos)
 target_link_libraries(flcl_chemistry PUBLIC flcl::flcl)
 
 set_target_properties(flcl_chemistry PROPERTIES POSITION_INDEPENDENT_CODE ON
@@ -512,7 +513,12 @@ set(ATMOSPHERE_CORE_DYNAMICS_KOKKOS_SOURCES
     iamas_atm_time_integration_acoustic_step.cpp)
 list(TRANSFORM ATMOSPHERE_CORE_DYNAMICS_KOKKOS_SOURCES PREPEND dynamics/)
 add_library(flcl_dynamics STATIC ${ATMOSPHERE_CORE_DYNAMICS_KOKKOS_SOURCES})
+target_link_libraries(flcl_dynamics PUBLIC Kokkos::kokkos)
 target_link_libraries(flcl_dynamics PUBLIC flcl::flcl)
+if(iAMAS_KOKKOS_OPENMP)
+    target_compile_definitions(flcl_dynamics PRIVATE IAMAS_REQUIRE_KOKKOS_OPENMP)
+    target_link_libraries(flcl_dynamics PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 set_target_properties(flcl_dynamics PROPERTIES POSITION_INDEPENDENT_CODE ON
                                                 LINK_LANGUAGE CXX )
@@ -578,7 +584,9 @@ endif()
 if(${USE_SW})
     list(APPEND ATMOSPHERE_COMPILE_DEFINITIONS USE_SW)
 endif()
-if(${USE_SERIALIZATION})
+if(iAMAS_KOKKOS_OPENMP)
+    target_compile_definitions(flcl_physics PRIVATE IAMAS_PARALLEL_RADIATION)
+elseif(USE_SERIALIZATION AND NOT USE_SW)
     list(APPEND ATMOSPHERE_COMPILE_DEFINITIONS USE_SERIALIZATION)
 endif()
 target_compile_definitions(core_atmosphere

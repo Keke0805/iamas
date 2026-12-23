@@ -37,12 +37,12 @@ KOKKOS_INLINE_FUNCTION real flux3(const real q_im2,const real q_im1, const real 
 
 
 #include <mpi.h>
-#include <vector>
 #include <map>
 #include <cstdio>
 #include <cstdlib>
-#ifndef KOKKOS_ENABLE_SERIAL
-#error "This implementation requires Kokkos Serial"
+#if defined(IAMAS_REQUIRE_KOKKOS_OPENMP) && \
+    (!defined(KOKKOS_ENABLE_OPENMP) || !defined(KOKKOS_ENABLE_DEFAULT_DEVICE_TYPE_OPENMP))
+#error "iAMAS_KOKKOS_OPENMP requires Kokkos OpenMP as its default execution space"
 #endif
 namespace {
 struct Profile {long long calls=0;int species=0,levels=0;double phases[3]={},core=0;};
@@ -138,7 +138,7 @@ extern "C" void advance_scalars_kokkos(int &maxEdges,int &num_scalars_dummy, int
     weight_time_old = 1. - weight_time_new;
     double stage_start=MPI_Wtime();
         const int EB=64;
-        Kokkos::parallel_for("Edges_local_mpe",Kokkos::RangePolicy<Kokkos::Serial>(edgeStart-1,edgeEnd),KOKKOS_LAMBDA(int e){
+        Kokkos::parallel_for("Edges_local_mpe",Kokkos::RangePolicy<>(edgeStart-1,edgeEnd),KOKKOS_LAMBDA(int e){
             if((!config_apply_lbcs)||(bdyMaskEdge(e)<nRelaxZone-1)){
                 for(int kb=0;kb<nVertLevels_dummy;kb+=4){const int nk=(nVertLevels_dummy-kb<4)?nVertLevels_dummy-kb:4;
                     for(int sb=0;sb<num_scalars_dummy;sb+=EB){const int ns=(num_scalars_dummy-sb<EB)?num_scalars_dummy-sb:EB;
@@ -161,11 +161,16 @@ extern "C" void advance_scalars_kokkos(int &maxEdges,int &num_scalars_dummy, int
             }
         });
     Kokkos::fence();profile_add(1,MPI_Wtime()-stage_start);stage_start=MPI_Wtime();
-// Serial-only scratch is reused by sequential cell invocations; never shared by threads.
     const int B = 16;
-    std::vector<real> scratch((nVertLevels_dummy+1)*B);
-    real *local_w = scratch.data();
-    Kokkos::parallel_for("Cells_fused_mpe", Kokkos::RangePolicy<Kokkos::Serial>(cellSolveStart-1,cellSolveEnd), KOKKOS_LAMBDA(int c) {
+    using cell_policy_type = Kokkos::TeamPolicy<>;
+    using cell_member_type = cell_policy_type::member_type;
+    using scratch_view_type = Kokkos::View<real*, typename cell_member_type::scratch_memory_space,
+                                           Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    cell_policy_type cell_policy(cellSolveEnd - cellSolveStart + 1, 1);
+    cell_policy.set_scratch_size(0, Kokkos::PerTeam((nVertLevels_dummy + 1) * B * sizeof(real)));
+    Kokkos::parallel_for("Cells_fused_mpe", cell_policy, KOKKOS_LAMBDA(const cell_member_type& team) {
+        const int c = cellSolveStart - 1 + team.league_rank();
+        scratch_view_type local_w(team.team_scratch(0), (nVertLevels_dummy + 1) * B);
         if (bdyMaskCell(c) > nRelaxZone) return;
 
         for (int sb=0;sb<num_scalars_dummy;sb+=B) {

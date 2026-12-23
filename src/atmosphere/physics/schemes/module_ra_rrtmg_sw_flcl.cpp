@@ -654,9 +654,9 @@ extern "C" void rrtmg_swrad_kokkos(flcl_ndarray_t *p3d_p,flcl_ndarray_t *p8w_p,f
     // wavelength corresponding to wavenum1 and wavenum2 (cm-1)
     auto wavemid = real3d("wavemid",{1,nbndsw + 1},{1,2},{1,2});
     #endif
-    #ifdef USE_SW
+    #if defined(USE_SW) || defined(IAMAS_PARALLEL_RADIATION)
     #warning "Using SW"
-        sw_workspace &ws = get_sw_ws(kts, kte, its, RAD_SW_CHUNK_SIZE, jts, jte,
+        sw_workspace &ws = get_sw_ws(kts, kte, 1, RAD_SW_CHUNK_SIZE, jts, jte,
                                      nbndsw, ngptsw, naerec, mxmol, noznlevels, SIZE_NLAY);
         auto tsfc       = ws.tsfc;
         auto landfrac   = ws.landfrac;
@@ -960,7 +960,7 @@ extern "C" void rrtmg_swrad_kokkos(flcl_ndarray_t *p3d_p,flcl_ndarray_t *p8w_p,f
         int current_chunk_end = std::min(chunk_start + RAD_SW_CHUNK_SIZE - 1, ite);
         int current_chunk_len = current_chunk_end - chunk_start + 1;  
         Kokkos::parallel_for(
-            "rrtmgsw_kokkos", Kokkos::RangePolicy<>(its,current_chunk_len + 1), KOKKOS_LAMBDA(int offset) {
+            "rrtmgsw_kokkos", Kokkos::RangePolicy<>(1,current_chunk_len + 1), KOKKOS_LAMBDA(int offset) {
                 //--- calculate the cosine of the solar zenith angle at the current time step to determine if the sun is
                 //    above or below the horizon (xt24 is the fractional part of simulation days plus half of radt in 
                 //    units of minutes, julian is in days, and radt is in minutes). do not call rrtmg_sw is night-time:
@@ -968,7 +968,7 @@ extern "C" void rrtmg_swrad_kokkos(flcl_ndarray_t *p3d_p,flcl_ndarray_t *p8w_p,f
                 #ifdef USE_SERIALIZATION
                 m = 1; j = 1; i = chunk_start + offset - 1;
                 #endif
-                #ifdef USE_SW
+                #if defined(USE_SW) || defined(IAMAS_PARALLEL_RADIATION)
                 m = offset; j =1;
                 i = chunk_start + offset - 1;
                 #endif

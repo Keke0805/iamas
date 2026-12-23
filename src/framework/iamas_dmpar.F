@@ -262,20 +262,20 @@ include 'mpif.h'
          config_pio_num_iotasks, &
          config_pio_stride
 #endif
-#ifdef iAMAS_OPENMP
+#if defined(iAMAS_OPENMP) || defined(iAMAS_KOKKOS_OPENMP)
       integer :: desiredThreadLevel, threadLevel
 #endif
 
       if ( present(mpi_comm) ) then
          dminfo % initialized_mpi = .false.
-#ifdef iAMAS_OPENMP
+#if defined(iAMAS_OPENMP) || defined(iAMAS_KOKKOS_OPENMP)
          desiredThreadLevel = MPI_THREAD_FUNNELED
          call MPI_Query_thread(threadLevel, mpi_ierr)
 #endif
          call MPI_Comm_dup(mpi_comm, dminfo % comm, mpi_ierr)
       else
          dminfo % initialized_mpi = .true.
-#ifdef iAMAS_OPENMP
+#if defined(iAMAS_OPENMP) || defined(iAMAS_KOKKOS_OPENMP)
          desiredThreadLevel = MPI_THREAD_FUNNELED
          call MPI_Init_thread(desiredThreadLevel, threadLevel, mpi_ierr)
 #else
@@ -283,6 +283,13 @@ include 'mpif.h'
 #endif
          call MPI_Comm_dup(MPI_COMM_WORLD, dminfo % comm, mpi_ierr)
       end if
+
+#ifdef iAMAS_KOKKOS_OPENMP
+      if (threadLevel < MPI_THREAD_FUNNELED) then
+         write(*,*) 'Kokkos OpenMP requires at least MPI_THREAD_FUNNELED'
+         call MPI_Abort(dminfo % comm, 1, mpi_ierr)
+      end if
+#endif
 
       ! Find out our rank and the total number of processors
       call MPI_Comm_rank(dminfo % comm, mpi_rank, mpi_ierr)

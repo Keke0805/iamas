@@ -24,6 +24,7 @@
 #include <Kokkos_Core.hpp>
 #include <flcl-cxx.hpp>
 #include <iostream>
+extern "C" void iamas_afcomm_stage(int, int);
 typedef double real;
 
 KOKKOS_INLINE_FUNCTION real flux4(const real &q_im2, const real &q_im1, const real &q_i, const real &q_ip1, const real &ua){
@@ -71,6 +72,7 @@ extern "C" void advance_scalars_mono_afcomm_kokkos(int &maxEdges, int &nCells, i
     bool local_advance_density = advance_density;
     // Launch each algorithmic stage once over all scalars instead of launching
     // every stage separately for every scalar.
+    iamas_afcomm_stage(1, 1);
     Kokkos::parallel_for("afcomm_flux_upwind_scale_all",
         Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0, edgeStart - 1}, {num_scalars, edgeEnd}),
         KOKKOS_LAMBDA(int iScalar, int iEdge) {
@@ -102,6 +104,9 @@ extern "C" void advance_scalars_mono_afcomm_kokkos(int &maxEdges, int &nCells, i
             }
     });
 
+    Kokkos::fence();
+    iamas_afcomm_stage(1, 0);
+    iamas_afcomm_stage(2, 1);
     Kokkos::parallel_for("afcomm_scale_wdtn_all",
         Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0, cellSolveStart - 1}, {num_scalars, cellSolveEnd}),
         KOKKOS_LAMBDA(int iScalar, int iCell) {
@@ -118,15 +123,28 @@ extern "C" void advance_scalars_mono_afcomm_kokkos(int &maxEdges, int &nCells, i
             }
     });
 
+    Kokkos::fence();
+    iamas_afcomm_stage(2, 0);
+    iamas_afcomm_stage(3, 1);
     Kokkos::parallel_for("afcomm_update_scalar_all",
         Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0, cellSolveStart - 1}, {num_scalars, cellSolveEnd}),
         KOKKOS_LAMBDA(int iScalar, int iCell) {
-            for (int i = 0; i < nEdgesOnCell(iCell); i++) {
-                int iEdge = edgesOnCell(i, iCell) - 1;
-                real sign = edgesOnCell_sign(i, iCell);
-                for (int k = 0; k < nVertLevels; k++) {
-                    scalar_new_arr_scalars(k, iCell, iScalar) -=
-                        sign * flux_arr_scalars(k, iEdge, iScalar) * invAreaCell(iCell);
+            for (int kb = 0; kb < nVertLevels; kb += 8) {
+                const int count = Kokkos::min(8, nVertLevels - kb);
+                real horizontal[8];
+                for (int j = 0; j < count; j++) {
+                    horizontal[j] = scalar_new_arr_scalars(kb + j, iCell, iScalar);
+                }
+                for (int i = 0; i < nEdgesOnCell(iCell); i++) {
+                    int iEdge = edgesOnCell(i, iCell) - 1;
+                    real sign = edgesOnCell_sign(i, iCell);
+                    for (int j = 0; j < count; j++) {
+                        horizontal[j] -=
+                            sign * flux_arr_scalars(kb + j, iEdge, iScalar) * invAreaCell(iCell);
+                    }
+                }
+                for (int j = 0; j < count; j++) {
+                    scalar_new_arr_scalars(kb + j, iCell, iScalar) = horizontal[j];
                 }
             }
             for (int k = 0; k < nVertLevels; k++) {
@@ -140,6 +158,9 @@ extern "C" void advance_scalars_mono_afcomm_kokkos(int &maxEdges, int &nCells, i
             }
     });
 
+    Kokkos::fence();
+    iamas_afcomm_stage(3, 0);
+    iamas_afcomm_stage(4, 1);
     Kokkos::parallel_for("afcomm_writeback_all",
         Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0, cellStart - 1}, {num_scalars, cellEnd}),
         KOKKOS_LAMBDA(int iScalar, int iCell) {
@@ -151,4 +172,5 @@ extern "C" void advance_scalars_mono_afcomm_kokkos(int &maxEdges, int &nCells, i
             }
     });
     Kokkos::fence();
+    iamas_afcomm_stage(4, 0);
 }

@@ -779,7 +779,7 @@ extern "C" void rrtmg_lwrad_kokkos(int &ids,int &ide,int &jds,int &jde,int &kds,
         real odcld_s[(ngptlw + 1) * (nlayers_all + 1) * 2 * 2];
         odcld = real4d((real*)odcld_s,{1,1,1,1},{ngptlw+1,nlayers_all+1,2,2});
     #endif
-    #ifdef USE_SW
+    #if defined(USE_SW) || defined(IAMAS_PARALLEL_RADIATION)
         lw_workspace &ws = get_lw_ws(kts, kte, 1, RAD_LW_CHUNK_SIZE, jts, jte,
                                      nbndlw, ngptlw, mxmol, maxxsec, noznlevels);
         auto mpas_nlay = int2d("mpas_nlay",{its,ite+1},{jts,jte+1});
@@ -914,7 +914,7 @@ extern "C" void rrtmg_lwrad_kokkos(int &ids,int &ide,int &jds,int &jde,int &kds,
                 #ifdef USE_SERIALIZATION
                 m = 1; j = 1; i = chunk_start + offset - 1;
                 #endif
-                #ifdef USE_SW
+                #if defined(USE_SW) || defined(IAMAS_PARALLEL_RADIATION)
                 m = offset; j =1;
                 i = chunk_start + offset - 1;
                 #endif

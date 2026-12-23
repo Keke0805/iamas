@@ -620,6 +620,18 @@ module atm_time_integration
       endif
    end subroutine iamas_precomm_stage
 
+   subroutine iamas_afcomm_stage(stage, start_flag) bind(C, name="iamas_afcomm_stage")
+      use, intrinsic :: iso_c_binding, only: c_int
+      integer(c_int), value :: stage, start_flag
+      character(len=32), parameter :: labels(4) = [character(len=32) :: &
+         'af_horizontal_limit', 'af_vertical_limit', 'af_cell_update', 'af_writeback']
+      if (start_flag /= 0) then
+         call iamas_timer_start(trim(labels(stage)))
+      else
+         call iamas_timer_stop(trim(labels(stage)))
+      endif
+   end subroutine iamas_afcomm_stage
+
 
 ! xinqu added
    subroutine atm_advance_acoustic_step_kokkos_f(maxEdges,nVertLevels,nCells, nEdges, nCellsSolve, cellStart, cellEnd, vertexStart, vertexEnd, edgeStart, edgeEnd, &
