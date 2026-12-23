@@ -103,6 +103,8 @@ include 'mpif.h'
    public :: iamas_dmpar_destroy_communication_list
    public :: iamas_dmpar_destroy_exchange_list
    public :: iamas_dmpar_get_time
+   public :: iamas_dmpar_halo_profile_init
+   public :: iamas_dmpar_halo_profile_report
    public :: iamas_dmpar_exch_group_create
    public :: iamas_dmpar_exch_group_destroy
    public :: iamas_dmpar_exch_group_add_field
@@ -218,7 +220,79 @@ include 'mpif.h'
 
 
 
+
+   integer, parameter :: haloLists = 1, haloRecvPost = 2, haloPackSend = 3, haloLocal = 4, &
+                         haloRecvUnpack = 5, haloSendWait = 6, haloRelease = 7
+   logical, save :: haloProfileEnabled = .false.
+   real(kind=R8KIND), save :: haloTime(haloRelease) = 0.0_R8KIND
+   real(kind=R8KIND), save :: haloMessages = 0.0_R8KIND, haloBytes = 0.0_R8KIND
+   integer, save :: haloCalls = 0
+
    contains
+
+   subroutine iamas_dmpar_halo_profile_init(dminfo)
+      type(dm_info), intent(in) :: dminfo
+      character(len=1) :: setting
+      integer :: status
+
+      if (dminfo % my_proc_id == IO_NODE) then
+         call get_environment_variable('IAMAS_HALO_PROFILE', setting, status=status)
+         haloProfileEnabled = status == 0 .and. setting == '1'
+      end if
+      call iamas_dmpar_bcast_logical(dminfo, haloProfileEnabled)
+      haloTime = 0.0_R8KIND
+      haloCalls = 0
+      haloMessages = 0.0_R8KIND
+      haloBytes = 0.0_R8KIND
+   end subroutine iamas_dmpar_halo_profile_init
+
+   ! The direct field exchanges run on the primary thread. Consecutive timestamps
+   ! partition each exchange without adding synchronization between MPI ranks.
+   subroutine halo_profile_mark(phase, startTime)
+      integer, intent(in) :: phase
+      real(kind=R8KIND), intent(inout) :: startTime
+      real(kind=R8KIND) :: endTime
+
+      if (haloProfileEnabled) then
+         call iamas_dmpar_get_time(endTime)
+         haloTime(phase) = haloTime(phase) + (endTime - startTime)
+         startTime = endTime
+      end if
+   end subroutine halo_profile_mark
+
+   subroutine iamas_dmpar_halo_profile_report(dminfo)
+      type(dm_info), intent(in) :: dminfo
+      character(len=24), parameter :: labels(0:haloRelease) = [character(len=24) :: &
+         'total', 'build_lists', 'allocate_post_recv', 'pack_post_send', 'local_copy', &
+         'wait_recv_unpack', 'wait_send', 'release_lists']
+      real(kind=RKIND) :: localTimes(0:haloRelease), avgTimes(0:haloRelease), maxTimes(0:haloRelease)
+      real(kind=RKIND) :: messages, bytes
+      integer :: calls, phase
+      character(len=StrKIND) :: line
+
+      if (.not. haloProfileEnabled) return
+
+      localTimes(0) = real(sum(haloTime), kind=RKIND)
+      localTimes(1:) = real(haloTime, kind=RKIND)
+      call iamas_dmpar_sum_real_array(dminfo, size(localTimes), localTimes, avgTimes)
+      call iamas_dmpar_max_real_array(dminfo, size(localTimes), localTimes, maxTimes)
+      call iamas_dmpar_sum_int(dminfo, haloCalls, calls)
+      call iamas_dmpar_sum_real(dminfo, real(haloMessages, kind=RKIND), messages)
+      call iamas_dmpar_sum_real(dminfo, real(haloBytes, kind=RKIND), bytes)
+
+      if (dminfo % my_proc_id == IO_NODE) then
+         write(line, '(a,i0,a,f22.0,a,f22.0)') &
+            'HALO_PROFILE direct_field rank_calls=', calls, ' sent_messages=', messages, ' sent_payload_bytes=', bytes
+         call iamas_log_write(trim(line))
+         avgTimes = avgTimes / real(dminfo % nprocs, kind=RKIND)
+         do phase = 0, haloRelease
+            write(line, '(a,a,a,f12.6,a,f12.6)') 'HALO_PROFILE direct_field ', trim(labels(phase)), &
+                  ' avg_rank_s=', avgTimes(phase), ' max_rank_s=', maxTimes(phase)
+            call iamas_log_write(trim(line))
+         end do
+      end if
+   end subroutine iamas_dmpar_halo_profile_report
+
 
 !-----------------------------------------------------------------------
 !  routine iamas_dmpar_init
@@ -4722,6 +4796,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       type (iamas_exchange_list), pointer :: exchListPtr
       type (iamas_communication_list), pointer :: sendList, recvList, commListPtr
       integer :: mpi_ierr, threadNum
+      real(kind=R8KIND) :: profileTime
       integer :: nHaloLayers, iHalo, i
       integer :: bufferOffset, nAdded
       integer, dimension(:), pointer :: haloLayers
@@ -4743,6 +4818,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       threadNum = iamas_threading_get_thread_num()
 
       if ( threadNum == 0 ) then
+        if (haloProfileEnabled) call iamas_dmpar_get_time(profileTime)
         if(present(haloLayersIn)) then
           nHaloLayers = size(haloLayersIn)
           allocate(haloLayers(nHaloLayers))
@@ -4762,6 +4838,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
         ! Setup Communication Lists
         call iamas_dmpar_build_comm_lists(field % sendList, field % recvList, haloLayers, field % dimsizes, sendList, recvList)
 
+        call halo_profile_mark(haloLists, profileTime)
         ! Allocate space in recv lists, and initiate mpi_irecv calls
         commListPtr => recvList
         do while(associated(commListPtr))
@@ -4772,6 +4849,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvPost, profileTime)
         ! Allocate space in send lists, copy data into buffer, and initiate mpi_isend calls
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -4801,10 +4879,16 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           end do
 
           call MPI_Isend(commListPtr % ibuffer, commListPtr % nList, MPI_INTEGERKIND, commListPtr % procID, dminfo % my_proc_id, dminfo % comm, commListPtr % reqID, mpi_ierr)
+          if (haloProfileEnabled) then
+            haloMessages = haloMessages + 1.0_R8KIND
+            haloBytes = haloBytes + real(commListPtr % nList, kind=R8KIND) * (storage_size(0) / 8)
+          end if
 
           commListPtr => commListPtr % next
         end do
 #endif
+        call halo_profile_mark(haloPackSend, profileTime)
+
 
         ! Handle local copy. If MPI is off, then only local copies are performed.
         fieldCursor => field
@@ -4831,6 +4915,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           fieldCursor => fieldCursor % next
         end do
 
+        call halo_profile_mark(haloLocal, profileTime)
 #ifdef _MPI
 
         ! Wait for mpi_irecv to finish, and unpack data from buffer
@@ -4860,6 +4945,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvUnpack, profileTime)
         ! wait for mpi_isend to finish.
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -4867,12 +4953,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloSendWait, profileTime)
         ! Destroy commLists.
         call iamas_dmpar_destroy_communication_list(sendList)
         call iamas_dmpar_destroy_communication_list(recvList)
 #endif
 
         deallocate(haloLayers)
+        call halo_profile_mark(haloRelease, profileTime)
+        if (haloProfileEnabled) haloCalls = haloCalls + 1
       end if
 
    end subroutine iamas_dmpar_exch_halo_field1d_integer!}}}
@@ -4899,6 +4988,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       type (iamas_exchange_list), pointer :: exchListPtr
       type (iamas_communication_list), pointer :: sendList, recvList, commListPtr
       integer :: mpi_ierr, threadNum
+      real(kind=R8KIND) :: profileTime
       integer :: nHaloLayers, iHalo, i, j
       integer :: bufferOffset, nAdded
       integer, dimension(:), pointer :: haloLayers
@@ -4920,6 +5010,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       threadNum = iamas_threading_get_thread_num()
 
       if ( threadNum == 0 ) then
+        if (haloProfileEnabled) call iamas_dmpar_get_time(profileTime)
         if(present(haloLayersIn)) then
           nHaloLayers = size(haloLayersIn)
           allocate(haloLayers(nHaloLayers))
@@ -4939,6 +5030,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
         ! Setup Communication Lists
         call iamas_dmpar_build_comm_lists(field % sendList, field % recvList, haloLayers, field % dimsizes, sendList, recvList)
 
+        call halo_profile_mark(haloLists, profileTime)
         ! Allocate space in recv lists, and initiate mpi_irecv calls
         commListPtr => recvList
         do while(associated(commListPtr))
@@ -4949,6 +5041,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvPost, profileTime)
         ! Allocate space in send lists, copy data into buffer, and initiate mpi_isend calls
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -4979,9 +5072,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           end do
 
           call MPI_Isend(commListPtr % ibuffer, commListPtr % nList, MPI_INTEGERKIND, commListPtr % procID, dminfo % my_proc_id, dminfo % comm, commListPtr % reqID, mpi_ierr)
+          if (haloProfileEnabled) then
+            haloMessages = haloMessages + 1.0_R8KIND
+            haloBytes = haloBytes + real(commListPtr % nList, kind=R8KIND) * (storage_size(0) / 8)
+          end if
           commListPtr => commListPtr % next
         end do
 #endif
+        call halo_profile_mark(haloPackSend, profileTime)
+
 
         ! Handle local copy. If MPI is off, then only local copies are performed.
         fieldCursor => field
@@ -5008,6 +5107,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           fieldCursor => fieldCursor % next
         end do
 
+        call halo_profile_mark(haloLocal, profileTime)
 #ifdef _MPI
 
         ! Wait for mpi_irecv to finish, and unpack data from buffer
@@ -5039,6 +5139,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvUnpack, profileTime)
         ! wait for mpi_isend to finish.
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5046,12 +5147,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+       call halo_profile_mark(haloSendWait, profileTime)
        ! Destroy commLists.
        call iamas_dmpar_destroy_communication_list(sendList)
        call iamas_dmpar_destroy_communication_list(recvList)
 #endif
 
        deallocate(haloLayers)
+        call halo_profile_mark(haloRelease, profileTime)
+        if (haloProfileEnabled) haloCalls = haloCalls + 1
      end if
 
    end subroutine iamas_dmpar_exch_halo_field2d_integer!}}}
@@ -5099,6 +5203,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       threadNum = iamas_threading_get_thread_num()
 
       if ( threadNum == 0 ) then
+        if (haloProfileEnabled) call iamas_dmpar_get_time(profileTime)
         if(present(haloLayersIn)) then
           nHaloLayers = size(haloLayersIn)
           allocate(haloLayers(nHaloLayers))
@@ -5118,6 +5223,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
         ! Setup Communication Lists
         call iamas_dmpar_build_comm_lists(field % sendList, field % recvList, haloLayers, field % dimsizes, sendList, recvList)
 
+        call halo_profile_mark(haloLists, profileTime)
         ! Allocate space in recv lists, and initiate mpi_irecv calls
         commListPtr => recvList
         do while(associated(commListPtr))
@@ -5128,6 +5234,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvPost, profileTime)
         ! Allocate space in send lists, copy data into buffer, and initiate mpi_isend calls
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5161,9 +5268,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           end do
 
           call MPI_Isend(commListPtr % ibuffer, commListPtr % nList, MPI_INTEGERKIND, commListPtr % procID, dminfo % my_proc_id, dminfo % comm, commListPtr % reqID, mpi_ierr)
+          if (haloProfileEnabled) then
+            haloMessages = haloMessages + 1.0_R8KIND
+            haloBytes = haloBytes + real(commListPtr % nList, kind=R8KIND) * (storage_size(0) / 8)
+          end if
           commListPtr => commListPtr % next
         end do
 #endif
+        call halo_profile_mark(haloPackSend, profileTime)
+
 
         ! Handle local copy. If MPI is off, then only local copies are performed.
         fieldCursor => field
@@ -5190,6 +5303,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           fieldCursor => fieldCursor % next
         end do
 
+        call halo_profile_mark(haloLocal, profileTime)
 #ifdef _MPI
 
         ! Wait for mpi_irecv to finish, and unpack data from buffer
@@ -5224,6 +5338,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+      call halo_profile_mark(haloRecvUnpack, profileTime)
       ! wait for mpi_isend to finish.
       commListPtr => sendList
       do while(associated(commListPtr))
@@ -5231,12 +5346,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
         commListPtr => commListPtr % next
       end do
 
+       call halo_profile_mark(haloSendWait, profileTime)
        ! Destroy commLists.
        call iamas_dmpar_destroy_communication_list(sendList)
        call iamas_dmpar_destroy_communication_list(recvList)
 #endif
 
        deallocate(haloLayers)
+        call halo_profile_mark(haloRelease, profileTime)
+        if (haloProfileEnabled) haloCalls = haloCalls + 1
      end if
 
    end subroutine iamas_dmpar_exch_halo_field3d_integer!}}}
@@ -5263,6 +5381,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       type (iamas_exchange_list), pointer :: exchListPtr
       type (iamas_communication_list), pointer :: sendList, recvList, commListPtr
       integer :: mpi_ierr, threadNum
+      real(kind=R8KIND) :: profileTime
       integer :: nHaloLayers, iHalo, i
       integer :: bufferOffset, nAdded
       integer, dimension(:), pointer :: haloLayers
@@ -5284,6 +5403,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       threadNum = iamas_threading_get_thread_num()
 
       if ( threadNum == 0 ) then
+        if (haloProfileEnabled) call iamas_dmpar_get_time(profileTime)
         if(present(haloLayersIn)) then
           nHaloLayers = size(haloLayersIn)
           allocate(haloLayers(nHaloLayers))
@@ -5303,6 +5423,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
         ! Setup Communication Lists
         call iamas_dmpar_build_comm_lists(field % sendList, field % recvList, haloLayers, field % dimsizes, sendList, recvList)
 
+        call halo_profile_mark(haloLists, profileTime)
         ! Allocate space in recv lists, and initiate mpi_irecv calls
         commListPtr => recvList
         do while(associated(commListPtr))
@@ -5313,6 +5434,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvPost, profileTime)
         ! Allocate space in send lists, copy data into buffer, and initiate mpi_isend calls
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5341,9 +5463,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           end do
 
           call MPI_Isend(commListPtr % rbuffer, commListPtr % nList, MPI_REALKIND, commListPtr % procID, dminfo % my_proc_id, dminfo % comm, commListPtr % reqID, mpi_ierr)
+          if (haloProfileEnabled) then
+            haloMessages = haloMessages + 1.0_R8KIND
+            haloBytes = haloBytes + real(commListPtr % nList, kind=R8KIND) * (storage_size(0.0_RKIND) / 8)
+          end if
           commListPtr => commListPtr % next
         end do
 #endif
+        call halo_profile_mark(haloPackSend, profileTime)
+
 
         ! Handle local copy. If MPI is off, then only local copies are performed.
         fieldCursor => field
@@ -5370,6 +5498,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           fieldCursor => fieldCursor % next
         end do
 
+        call halo_profile_mark(haloLocal, profileTime)
 #ifdef _MPI
 
         ! Wait for mpi_irecv to finish, and unpack data from buffer
@@ -5399,6 +5528,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvUnpack, profileTime)
         ! wait for mpi_isend to finish.
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5406,12 +5536,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+       call halo_profile_mark(haloSendWait, profileTime)
        ! Destroy commLists.
        call iamas_dmpar_destroy_communication_list(sendList)
        call iamas_dmpar_destroy_communication_list(recvList)
 #endif
 
        deallocate(haloLayers)
+        call halo_profile_mark(haloRelease, profileTime)
+        if (haloProfileEnabled) haloCalls = haloCalls + 1
      end if
 
    end subroutine iamas_dmpar_exch_halo_field1d_real!}}}
@@ -5438,6 +5571,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       type (iamas_exchange_list), pointer :: exchListPtr
       type (iamas_communication_list), pointer :: sendList, recvList, commListPtr
       integer :: mpi_ierr, threadNum
+      real(kind=R8KIND) :: profileTime
       integer :: nHaloLayers, iHalo, i, j
       integer :: bufferOffset, nAdded
       integer, dimension(:), pointer :: haloLayers
@@ -5459,6 +5593,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       threadNum = iamas_threading_get_thread_num()
 
       if ( threadNum == 0 ) then
+        if (haloProfileEnabled) call iamas_dmpar_get_time(profileTime)
         if(present(haloLayersIn)) then
           nHaloLayers = size(haloLayersIn)
           allocate(haloLayers(nHaloLayers))
@@ -5477,6 +5612,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
         ! Setup Communication Lists
         call iamas_dmpar_build_comm_lists(field % sendList, field % recvList, haloLayers, field % dimsizes, sendList, recvList)
 
+        call halo_profile_mark(haloLists, profileTime)
         ! Allocate space in recv lists, and initiate mpi_irecv calls
         commListPtr => recvList
         do while(associated(commListPtr))
@@ -5487,6 +5623,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvPost, profileTime)
         ! Allocate space in send lists, copy data into buffer, and initiate mpi_isend calls
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5517,9 +5654,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           end do
 
           call MPI_Isend(commListPtr % rbuffer, commListPtr % nList, MPI_REALKIND, commListPtr % procID, dminfo % my_proc_id, dminfo % comm, commListPtr % reqID, mpi_ierr)
+          if (haloProfileEnabled) then
+            haloMessages = haloMessages + 1.0_R8KIND
+            haloBytes = haloBytes + real(commListPtr % nList, kind=R8KIND) * (storage_size(0.0_RKIND) / 8)
+          end if
           commListPtr => commListPtr % next
         end do
 #endif
+        call halo_profile_mark(haloPackSend, profileTime)
+
 
         ! Handle local copy. If MPI is off, then only local copies are performed.
         fieldCursor => field
@@ -5546,6 +5689,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           fieldCursor => fieldCursor % next
         end do
 
+        call halo_profile_mark(haloLocal, profileTime)
 #ifdef _MPI
 
         ! Wait for mpi_irecv to finish, and unpack data from buffer
@@ -5577,6 +5721,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvUnpack, profileTime)
         ! wait for mpi_isend to finish.
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5584,12 +5729,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+       call halo_profile_mark(haloSendWait, profileTime)
        ! Destroy commLists.
        call iamas_dmpar_destroy_communication_list(sendList)
        call iamas_dmpar_destroy_communication_list(recvList)
 #endif
 
        deallocate(haloLayers)
+        call halo_profile_mark(haloRelease, profileTime)
+        if (haloProfileEnabled) haloCalls = haloCalls + 1
      end if
 
    end subroutine iamas_dmpar_exch_halo_field2d_real!}}}
@@ -5617,6 +5765,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       type (iamas_exchange_list), pointer :: exchListPtr
       type (iamas_communication_list), pointer :: sendList, recvList, commListPtr
       integer :: mpi_ierr, threadNum
+      real(kind=R8KIND) :: profileTime
       integer :: nHaloLayers, iHalo, i, j, k
       integer :: bufferOffset, nAdded
       integer, dimension(:), pointer :: haloLayers
@@ -5638,6 +5787,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       threadNum = iamas_threading_get_thread_num()
 
       if ( threadNum == 0 ) then
+        if (haloProfileEnabled) call iamas_dmpar_get_time(profileTime)
         if(present(haloLayersIn)) then
           nHaloLayers = size(haloLayersIn)
           allocate(haloLayers(nHaloLayers))
@@ -5656,6 +5806,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
         ! Setup Communication Lists
         call iamas_dmpar_build_comm_lists(field % sendList, field % recvList, haloLayers, field % dimsizes, sendList, recvList)
 
+        call halo_profile_mark(haloLists, profileTime)
         ! Allocate space in recv lists, and initiate mpi_irecv calls
         commListPtr => recvList
         do while(associated(commListPtr))
@@ -5666,6 +5817,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvPost, profileTime)
         ! Allocate space in send lists, copy data into buffer, and initiate mpi_isend calls
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5699,9 +5851,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           end do
 
           call MPI_Isend(commListPtr % rbuffer, commListPtr % nList, MPI_REALKIND, commListPtr % procID, dminfo % my_proc_id, dminfo % comm, commListPtr % reqID, mpi_ierr)
+          if (haloProfileEnabled) then
+            haloMessages = haloMessages + 1.0_R8KIND
+            haloBytes = haloBytes + real(commListPtr % nList, kind=R8KIND) * (storage_size(0.0_RKIND) / 8)
+          end if
           commListPtr => commListPtr % next
         end do
 #endif
+        call halo_profile_mark(haloPackSend, profileTime)
+
 
         ! Handle local copy. If MPI is off, then only local copies are performed.
         fieldCursor => field
@@ -5728,6 +5886,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           fieldCursor => fieldCursor % next
         end do
 
+        call halo_profile_mark(haloLocal, profileTime)
 #ifdef _MPI
 
         ! Wait for mpi_irecv to finish, and unpack data from buffer
@@ -5762,6 +5921,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvUnpack, profileTime)
         ! wait for mpi_isend to finish.
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5769,12 +5929,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+       call halo_profile_mark(haloSendWait, profileTime)
        ! Destroy commLists.
        call iamas_dmpar_destroy_communication_list(sendList)
        call iamas_dmpar_destroy_communication_list(recvList)
 #endif
 
        deallocate(haloLayers)
+        call halo_profile_mark(haloRelease, profileTime)
+        if (haloProfileEnabled) haloCalls = haloCalls + 1
      end if
 
    end subroutine iamas_dmpar_exch_halo_field3d_real!}}}
@@ -5801,6 +5964,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       type (iamas_exchange_list), pointer :: exchListPtr
       type (iamas_communication_list), pointer :: sendList, recvList, commListPtr
       integer :: mpi_ierr, threadNum
+      real(kind=R8KIND) :: profileTime
       integer :: nHaloLayers, iHalo, i, j, k, l
       integer :: bufferOffset, nAdded
       integer, dimension(:), pointer :: haloLayers
@@ -5822,6 +5986,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       threadNum = iamas_threading_get_thread_num()
 
       if ( threadNum == 0 ) then
+        if (haloProfileEnabled) call iamas_dmpar_get_time(profileTime)
         if(present(haloLayersIn)) then
           nHaloLayers = size(haloLayersIn)
           allocate(haloLayers(nHaloLayers))
@@ -5841,6 +6006,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
         ! Setup Communication Lists
         call iamas_dmpar_build_comm_lists(field % sendList, field % recvList, haloLayers, field % dimsizes, sendList, recvList)
 
+        call halo_profile_mark(haloLists, profileTime)
         ! Allocate space in recv lists, and initiate mpi_irecv calls
         commListPtr => recvList
         do while(associated(commListPtr))
@@ -5851,6 +6017,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvPost, profileTime)
         ! Allocate space in send lists, copy data into buffer, and initiate mpi_isend calls
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5888,9 +6055,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           end do
 
           call MPI_Isend(commListPtr % rbuffer, commListPtr % nList, MPI_REALKIND, commListPtr % procID, dminfo % my_proc_id, dminfo % comm, commListPtr % reqID, mpi_ierr)
+          if (haloProfileEnabled) then
+            haloMessages = haloMessages + 1.0_R8KIND
+            haloBytes = haloBytes + real(commListPtr % nList, kind=R8KIND) * (storage_size(0.0_RKIND) / 8)
+          end if
           commListPtr => commListPtr % next
         end do
 #endif
+        call halo_profile_mark(haloPackSend, profileTime)
+
 
         ! Handle local copy. If MPI is off, then only local copies are performed.
         fieldCursor => field
@@ -5917,6 +6090,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           fieldCursor => fieldCursor % next
         end do
 
+        call halo_profile_mark(haloLocal, profileTime)
 #ifdef _MPI
 
         ! Wait for mpi_irecv to finish, and unpack data from buffer
@@ -5955,6 +6129,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvUnpack, profileTime)
         ! wait for mpi_isend to finish.
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -5962,12 +6137,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+       call halo_profile_mark(haloSendWait, profileTime)
        ! Destroy commLists.
        call iamas_dmpar_destroy_communication_list(sendList)
        call iamas_dmpar_destroy_communication_list(recvList)
 #endif
 
        deallocate(haloLayers)
+        call halo_profile_mark(haloRelease, profileTime)
+        if (haloProfileEnabled) haloCalls = haloCalls + 1
      end if
 
    end subroutine iamas_dmpar_exch_halo_field4d_real!}}}
@@ -5994,6 +6172,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       type (iamas_exchange_list), pointer :: exchListPtr
       type (iamas_communication_list), pointer :: sendList, recvList, commListPtr
       integer :: mpi_ierr, threadNum
+      real(kind=R8KIND) :: profileTime
       integer :: nHaloLayers, iHalo, i, j, k, l, m
       integer :: bufferOffset, nAdded
       integer, dimension(:), pointer :: haloLayers
@@ -6015,6 +6194,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
       threadNum = iamas_threading_get_thread_num()
 
       if ( threadNum == 0 ) then
+        if (haloProfileEnabled) call iamas_dmpar_get_time(profileTime)
         if(present(haloLayersIn)) then
           nHaloLayers = size(haloLayersIn)
           allocate(haloLayers(nHaloLayers))
@@ -6034,6 +6214,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
         ! Setup Communication Lists
         call iamas_dmpar_build_comm_lists(field % sendList, field % recvList, haloLayers, field % dimsizes, sendList, recvList)
 
+        call halo_profile_mark(haloLists, profileTime)
         ! Allocate space in recv lists, and initiate mpi_irecv calls
         commListPtr => recvList
         do while(associated(commListPtr))
@@ -6044,6 +6225,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvPost, profileTime)
         ! Allocate space in send lists, copy data into buffer, and initiate mpi_isend calls
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -6084,9 +6266,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           end do
 
           call MPI_Isend(commListPtr % rbuffer, commListPtr % nList, MPI_REALKIND, commListPtr % procID, dminfo % my_proc_id, dminfo % comm, commListPtr % reqID, mpi_ierr)
+          if (haloProfileEnabled) then
+            haloMessages = haloMessages + 1.0_R8KIND
+            haloBytes = haloBytes + real(commListPtr % nList, kind=R8KIND) * (storage_size(0.0_RKIND) / 8)
+          end if
           commListPtr => commListPtr % next
         end do
 #endif
+        call halo_profile_mark(haloPackSend, profileTime)
+
 
         ! Handle local copy. If MPI is off, then only local copies are performed.
         fieldCursor => field
@@ -6113,6 +6301,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           fieldCursor => fieldCursor % next
         end do
 
+        call halo_profile_mark(haloLocal, profileTime)
 #ifdef _MPI
 
         ! Wait for mpi_irecv to finish, and unpack data from buffer
@@ -6157,6 +6346,7 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+        call halo_profile_mark(haloRecvUnpack, profileTime)
         ! wait for mpi_isend to finish.
         commListPtr => sendList
         do while(associated(commListPtr))
@@ -6164,12 +6354,15 @@ subroutine iamas_dmpar_get_exch_list(haloLayer, ownedListField, neededListField,
           commListPtr => commListPtr % next
         end do
 
+       call halo_profile_mark(haloSendWait, profileTime)
        ! Destroy commLists.
        call iamas_dmpar_destroy_communication_list(sendList)
        call iamas_dmpar_destroy_communication_list(recvList)
 #endif
 
        deallocate(haloLayers)
+        call halo_profile_mark(haloRelease, profileTime)
+        if (haloProfileEnabled) haloCalls = haloCalls + 1
      end if
 
    end subroutine iamas_dmpar_exch_halo_field5d_real!}}}

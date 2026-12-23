@@ -334,6 +334,7 @@ module iamas_subdriver
       end if
 
       call iamas_timer_stop('initialize')
+      call iamas_dmpar_halo_profile_init(domain_ptr % dminfo)
 
    end subroutine iamas_init
 
@@ -373,6 +374,7 @@ module iamas_subdriver
       call iamas_timer_stop('total time')
       call iamas_timer_write_header()
       call iamas_timer_write()
+      call iamas_dmpar_halo_profile_report(domain_ptr % dminfo)
       call iamas_timer_finalize(domain_ptr)
 
       !

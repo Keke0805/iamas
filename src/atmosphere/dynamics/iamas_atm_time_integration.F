@@ -1533,6 +1533,7 @@ module atm_time_integration
 
       end if
         
+      call iamas_timer_start('halo_rk_input')
 ! theta_m
       call iamas_dmpar_exch_halo_field(theta_m_field)
  
@@ -1554,6 +1555,7 @@ module atm_time_integration
 
 ! rtheta_p
       call iamas_dmpar_exch_halo_field(rtheta_p_field)
+      call iamas_timer_stop('halo_rk_input')
 
       call iamas_timer_start('atm_rk_integration_setup')
 
@@ -1965,7 +1967,9 @@ module atm_time_integration
 ! tend_u
             call iamas_pool_get_subpool(domain % blocklist % structs, 'tend', tend)
             call iamas_pool_get_field(tend, 'u', tend_u_field)
+            call iamas_timer_start('halo_tend_u')
             call iamas_dmpar_exch_halo_field(tend_u_field, (/ 1 /))
+            call iamas_timer_stop('halo_tend_u')
    
             call iamas_timer_start('small_step_prep')
 
@@ -2129,7 +2133,9 @@ module atm_time_integration
 
                call iamas_pool_get_subpool(domain % blocklist % structs, 'diag', diag)
                call iamas_pool_get_field(diag, 'rho_pp', rho_pp_field)
+               call iamas_timer_start('halo_acoustic_rho')
                call iamas_dmpar_exch_halo_field(rho_pp_field, (/ 1 /))
+               call iamas_timer_stop('halo_acoustic_rho')
 
                call iamas_timer_start('atm_advance_acoustic_step')
                block => domain % blocklist
@@ -2189,7 +2195,9 @@ module atm_time_integration
 
                call iamas_pool_get_subpool(domain % blocklist % structs, 'diag', diag)
                call iamas_pool_get_field(diag, 'rtheta_pp', rtheta_pp_field)
+               call iamas_timer_start('halo_acoustic_rtheta')
                call iamas_dmpar_exch_halo_field(rtheta_pp_field, (/ 1 /))
+               call iamas_timer_stop('halo_acoustic_rtheta')
 
 !  complete update of horizontal momentum by including 3d divergence damping at the end of the acoustic step
 
@@ -2218,6 +2226,7 @@ module atm_time_integration
             end do  ! end of acoustic steps loop
 
             !CR: SMALLER STENCIL?: call iamas_dmpar_exch_halo_field(block % diag % rw_p, (/ 1 /))
+            call iamas_timer_start('halo_recover_input')
             call iamas_pool_get_subpool(domain % blocklist % structs, 'diag', diag)
             call iamas_pool_get_field(diag, 'rw_p', rw_p_field)
             call iamas_dmpar_exch_halo_field(rw_p_field)
@@ -2232,6 +2241,7 @@ module atm_time_integration
             ! the second layer of halo cells must be exchanged before calling atm_recover_large_step_variables
             call iamas_pool_get_field(diag, 'rtheta_pp', rtheta_pp_field)
             call iamas_dmpar_exch_halo_field(rtheta_pp_field, (/ 2 /))
+            call iamas_timer_stop('halo_recover_input')
 
             call iamas_timer_start('atm_recover_large_step_variables')
             block => domain % blocklist
@@ -2670,6 +2680,7 @@ module atm_time_integration
                block => block % next
             end do
             call iamas_timer_stop('atm_compute_solve_diagnostics')
+            call iamas_timer_start('halo_after_diagnostics')
 
 
             ! w
@@ -2693,6 +2704,7 @@ module atm_time_integration
             end if
 
             ! set the zero-gradient condition on w for regional_iAMAS
+            call iamas_timer_stop('halo_after_diagnostics')
             
             if ( config_apply_lbcs ) then  ! regional_iAMAS addition
               block => domain % blocklist
