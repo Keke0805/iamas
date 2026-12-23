@@ -1364,6 +1364,7 @@ module atm_time_integration
       real (kind=RKIND), pointer :: config_dt
       character (len=StrKIND), pointer :: config_microp_scheme
       character (len=StrKIND), pointer :: config_convection_scheme
+      character (len=StrKIND), parameter :: rkInputHaloGroup = 'RKInputHaloGroup'
 
       integer, pointer :: num_scalars, index_qv, nCells, nCellsSolve, nEdges, nEdgesSolve, nVertices, nVerticesSolve, nVertLevels
       integer, pointer :: index_qc, index_qr, index_qi, index_qs, index_qg, index_nr, index_ni
@@ -1534,27 +1535,28 @@ module atm_time_integration
       end if
         
       call iamas_timer_start('halo_rk_input')
-! theta_m
-      call iamas_dmpar_exch_halo_field(theta_m_field)
- 
-! scalars
-      call iamas_dmpar_exch_halo_field(scalars_field)
+      ! These six consecutive input exchanges all use time level 1 and have no
+      ! computation between them, so aggregate them into one neighbor exchange.
+      call iamas_timer_start('halo_rk_input_group_setup')
+      call iamas_dmpar_exch_group_create(domain, rkInputHaloGroup)
+      call iamas_dmpar_exch_group_add_field(domain, rkInputHaloGroup, 'theta_m', timeLevel=1)
+      call iamas_dmpar_exch_group_add_field(domain, rkInputHaloGroup, 'scalars', timeLevel=1)
 
 #ifdef DO_CHEMISTRY
-! chem
       if (trim(config_chem_opt) .ne. "no_chemistry") then
-        call iamas_dmpar_exch_halo_field(chem_field)
+        call iamas_dmpar_exch_group_add_field(domain, rkInputHaloGroup, 'chem', timeLevel=1)
       end if
 #endif
 
-! pressure_p
-      call iamas_dmpar_exch_halo_field(pressure_p_field)
+      call iamas_dmpar_exch_group_add_field(domain, rkInputHaloGroup, 'pressure_p', timeLevel=1)
+      call iamas_dmpar_exch_group_add_field(domain, rkInputHaloGroup, 'phi_p', timeLevel=1)
+      call iamas_dmpar_exch_group_add_field(domain, rkInputHaloGroup, 'rtheta_p', timeLevel=1)
+      call iamas_timer_stop('halo_rk_input_group_setup')
 
-! jwfeng: phi_p
-      call iamas_dmpar_exch_halo_field(phi_p_field)
-
-! rtheta_p
-      call iamas_dmpar_exch_halo_field(rtheta_p_field)
+      call iamas_timer_start('halo_rk_input_group_exchange')
+      call iamas_dmpar_exch_group_full_halo_exch(domain, rkInputHaloGroup)
+      call iamas_timer_stop('halo_rk_input_group_exchange')
+      call iamas_dmpar_exch_group_destroy(domain, rkInputHaloGroup)
       call iamas_timer_stop('halo_rk_input')
 
       call iamas_timer_start('atm_rk_integration_setup')

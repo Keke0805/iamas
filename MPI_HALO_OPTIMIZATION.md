@@ -19,6 +19,12 @@ The 30-minute run completed 20 steps. Direct exchanges took 24.748628 seconds pe
 
 The run made 950,400 direct field calls, posted 5,674,680 send messages, and sent 366,499,369,600 bytes of aggregate payload. These are sums over MPI ranks and count each message at its sender.
 
-The first candidate merges six contiguous RK input halo calls for `theta_m`, `scalars`, optional `chem`, `pressure_p`, `phi_p`, and `rtheta_p`. Each remains at time level 1. A 6-minute check completed four steps and found zero bit-pattern differences across the same 68 state variables. Its average `halo_rk_input` time fell from 5.1499 to 1.8581 seconds per rank. Average total integration time changed from 158.6598 to 158.3230 seconds. A matching 30-minute run is in progress before accepting this as a performance improvement.
+The first candidate merges six contiguous RK input halo calls for `theta_m`, `scalars`, optional `chem`, `pressure_p`, `phi_p`, and `rtheta_p`. Each remains at time level 1. The group is rebuilt at each RK input exchange. Its setup cost was negligible in the measured configuration.
+
+The 6-minute check completed four steps and found zero bit-pattern differences across the same 68 state variables. Average `halo_rk_input` time fell from 5.1499 to 1.8581 seconds per rank, a 63.9% reduction. Average total integration time changed from 158.6598 to 158.3230 seconds.
+
+The matching 30-minute run completed 20 steps with zero model errors. Average `halo_rk_input` time fell from 10.0479 to 4.1146 seconds per rank, a 59.1% reduction. Average integration time changed from 359.4966 to 358.4187 seconds, a 0.30% reduction. For the full halo collection, the baseline direct exchange counter reported 24.7486 seconds per rank. The grouped run's direct counter reported 19.6917 seconds, while the newly grouped RK exchange took 4.1146 seconds. Adding the separately timed group exchange gives 23.8063 seconds, 3.8% below the baseline total. This counter addition accounts for the fact that grouped messages do not pass through the direct-field counter.
+
+The stable timing supports this field group as a retained stage. The measured change is concentrated in the RK input exchange. Its effect on end-to-end integration remains small because that exchange is a small fraction of total integration time.
 
 Detailed logs and job metadata are stored with the experiment results under `ordinary-transport-mpe-20261125/mpi-halo-20261224` in the shared workspace.
