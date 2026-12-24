@@ -262,38 +262,25 @@ extern "C" void atm_compute_dyn_tend_kokkos(int &nCells, int &nEdges, int &nVert
         }
         
     }
-    /**
-     * tendency for density.
-     * accumulate total water here for later use in w tendency calculation.
-     * accumulate horizontal mass-flux
-    */
-   Kokkos::parallel_for(
-    "Cell_Kokkos",Kokkos::RangePolicy<>(cellStart, cellEnd + 1), KOKKOS_LAMBDA(int iCell) {
-    // for(int iCell = cellStart; iCell <= cellEnd; iCell++){
-        for(int k = 1; k<= nVertLevels; k++){
-            h_divergence(k,iCell) = 0.0;
-        }
-        for(int i = 1; i <= nEdgesOnCell(iCell); i++){
-            int iEdge = edgesOnCell(i,iCell);
-            real edge_sign = edgesOnCell_sign(i,iCell) * dvEdge(iEdge);
-            for(int k = 1; k <= nVertLevels; k++){
-                h_divergence(k,iCell) = h_divergence(k,iCell) + edge_sign * ru(k,iEdge);
-            }
-        }
-    // }
-    });
-    Kokkos::fence();
-
-    // compute horiontal mass-flux divergence, add vertical mass flux divergence to complete tend_rho
+    // Accumulate each cell's horizontal mass flux before normalizing by its area.
     Kokkos::parallel_for(
-        "Cell_Kokkos",Kokkos::RangePolicy<>(cellStart, cellEnd + 1), KOKKOS_LAMBDA(int iCell) {
-    // for(int iCell = cellStart; iCell <= cellEnd; iCell++){
-        real r = invAreaCell(iCell);
-        for(int k = 1; k <= nVertLevels; k++){
-            h_divergence(k,iCell) = h_divergence(k,iCell) * r;
-        }
-    // }
-    });
+        "Horizontal_mass_divergence", Kokkos::RangePolicy<>(cellStart, cellEnd + 1),
+        KOKKOS_LAMBDA(int iCell) {
+            for (int k = 1; k <= nVertLevels; k++) {
+                h_divergence(k, iCell) = 0.0;
+            }
+            for (int i = 1; i <= nEdgesOnCell(iCell); i++) {
+                int iEdge = edgesOnCell(i, iCell);
+                real edge_sign = edgesOnCell_sign(i, iCell) * dvEdge(iEdge);
+                for (int k = 1; k <= nVertLevels; k++) {
+                    h_divergence(k, iCell) = h_divergence(k, iCell) + edge_sign * ru(k, iEdge);
+                }
+            }
+            real r = invAreaCell(iCell);
+            for (int k = 1; k <= nVertLevels; k++) {
+                h_divergence(k, iCell) = h_divergence(k, iCell) * r;
+            }
+        });
     Kokkos::fence();
 
     /**

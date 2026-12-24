@@ -550,8 +550,7 @@ extern "C" void mieaer_kokkos(int &kts, int &kte, int &nbin_o, int &nswbands, in
         lwrefindx_shell_all, Kokkos::ALL(), Kokkos::ALL(),
         column_range, Kokkos::ALL());
 
-    Kokkos::parallel_for(
-        "mieaer_kokkos", current_chunk_len, KOKKOS_LAMBDA(int idx) {
+    const auto compute_column = KOKKOS_LAMBDA(int idx) {
             int iclm = idx;
             real fv;
             std::complex<real> aa;
@@ -703,7 +702,20 @@ extern "C" void mieaer_kokkos(int &kts, int &kte, int &nbin_o, int &nswbands, in
                     }
                 }
             }
-        });
+        };
+
+#if defined(USE_SW) && defined(KOKKOS_ENABLE_DEFAULT_DEVICE_TYPE_OPENMP)
+    if (option_method == 1 && option_mie == 1) {
+        // Keep the Sunway sectional lookup on the rank's primary MPE.
+        for (int column = 0; column < current_chunk_len; ++column) {
+            compute_column(column);
+        }
+    } else {
+        Kokkos::parallel_for("mieaer_kokkos", current_chunk_len, compute_column);
+    }
+#else
+    Kokkos::parallel_for("mieaer_kokkos", current_chunk_len, compute_column);
+#endif
     }
     Kokkos::fence();
 }
